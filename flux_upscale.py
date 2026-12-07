@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import pathlib
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,9 +11,6 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from tqdm import tqdm
-
-Upscaler = Any
-
 
 def _fontnn_search_paths() -> list[Path]:
     here = Path(__file__).resolve().parent
@@ -93,24 +89,23 @@ def _extract_model_config(checkpoint: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
-def load_checkpoint(checkpoint_path: Path) -> tuple[Upscaler, dict[str, Any]]:
+def load_checkpoint(checkpoint_path: Path) -> tuple[torch.nn.Module, dict[str, Any]]:
     AtlasSuperResolutionNet, UpscalerConfig = _import_upscaler_classes()
-    pathlib.PosixPath = pathlib.WindowsPath
     try:
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    except TypeError:
-        checkpoint = torch.load(checkpoint_path, map_location="cpu")
-    except Exception:
-        from torch.serialization import safe_globals
-
-        with safe_globals([pathlib.PosixPath]):
-            checkpoint = torch.load(checkpoint_path, map_location="cpu")
+        # Checkpoints should contain tensors and primitive metadata only. Keep
+        # PyTorch's restricted loader enabled for untrusted downloaded files.
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    except TypeError as exc:
+        raise RuntimeError(
+            "This upscaler requires a PyTorch version with weights_only checkpoint support. "
+            "Upgrade PyTorch or convert a trusted checkpoint to a state_dict-only format."
+        ) from exc
 
     if not isinstance(checkpoint, dict):
         raise ValueError(f"Unsupported checkpoint format: {type(checkpoint).__name__}")
 
     model_config = _extract_model_config(checkpoint)
-    model = Upscaler(UpscalerConfig(**model_config))
+    model = AtlasSuperResolutionNet(UpscalerConfig(**model_config))
     state_dict = _extract_state_dict(checkpoint)
     model.load_state_dict(state_dict, strict=True)
     model.eval()
