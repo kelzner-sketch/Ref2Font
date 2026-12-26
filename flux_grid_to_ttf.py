@@ -794,9 +794,9 @@ def main() -> None:
             cell_w,
             y_shift_px=glyph_entry["y_shift_px"],
             align_mode=args.align_mode,
-            visual_center_x=glyph_entry.get("visual_center_x",
+            visual_center_x=glyph_entry.get("visual_center_x", None),
             use_curves=args.curves,
-            corner_angle=args.corner_angle),
+            corner_angle=args.corner_angle,
         )
 
         glyph_dict[ch] = pen.glyph()
