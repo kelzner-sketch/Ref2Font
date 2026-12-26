@@ -95,6 +95,7 @@ def contours_from_image(
     smooth_iters: int,
     invert: bool,
     edge_blur: float = 0.45,
+    skip_smoothing: bool = False,
 ) -> tuple[list[np.ndarray], tuple[float, float, float, float] | None]:
     
     # Подготовка
@@ -141,7 +142,9 @@ def contours_from_image(
             pts = pts[:-1]
         
         # Smooth the simplified closed contour without a duplicate endpoint.
-        if smooth_iters > 0 and pts.shape[0] > 3:
+        # With quadratic output the simplified polygon is already the spline's
+        # control polygon, so subdividing it here would only re-add points.
+        if smooth_iters > 0 and pts.shape[0] > 3 and not skip_smoothing:
             pts = chaikin_smooth(pts, iterations=smooth_iters)
 
         if pts.shape[0] >= 3:
@@ -158,6 +161,72 @@ def contours_from_image(
     return simplified, bbox
 
 
+def detect_corners(points: np.ndarray, angle_threshold_deg: float = 72.0) -> set[int]:
+    """Indices of vertices sharp enough to stay on-curve.
+
+    The interior angle is measured between the edges meeting at each vertex of a
+    closed polygon. Anything sharper than the threshold is treated as a corner and
+    is preserved exactly; everything else becomes a smooth off-curve control point.
+    """
+    n = len(points)
+    if n < 3:
+        return set(range(n))
+    corners: set[int] = set()
+    cos_limit = np.cos(np.deg2rad(angle_threshold_deg))
+    for i in range(n):
+        prev_v = points[i] - points[(i - 1) % n]
+        next_v = points[(i + 1) % n] - points[i]
+        ln_p = float(np.hypot(*prev_v))
+        ln_n = float(np.hypot(*next_v))
+        if ln_p < 1e-9 or ln_n < 1e-9:
+            continue
+        # Angle of deviation from straight: 0 means collinear, 180 means a spike.
+        cosang = float(np.dot(prev_v, next_v)) / (ln_p * ln_n)
+        cosang = max(-1.0, min(1.0, cosang))
+        if cosang < cos_limit:
+            corners.add(i)
+    return corners
+
+
+def draw_contour_quadratic(pen, pts: list[tuple[float, float]], corners: set[int]) -> None:
+    """Emit one closed contour as a TrueType quadratic B-spline.
+
+    Vertices marked as corners are written as on-curve points so they stay sharp.
+    Every other vertex is an off-curve control point; TrueType implies an on-curve
+    point midway between consecutive off-curve points, which is exactly the limit
+    curve Chaikin subdivision converges to. The result is the same shape the old
+    polygon approximated, with roughly a quarter of the points and real curves.
+    """
+    n = len(pts)
+    if n < 3:
+        return
+    if not corners:
+        # Fully smooth contour: all points off-curve, no explicit start point.
+        pen.qCurveTo(*pts, None)
+        pen.closePath()
+        return
+
+    order = sorted(corners)
+    start = order[0]
+    pen.moveTo(pts[start])
+    pending: list[tuple[float, float]] = []
+    for step in range(1, n + 1):
+        idx = (start + step) % n
+        pt = pts[idx]
+        if idx in corners:
+            if pending:
+                pen.qCurveTo(*pending, pt)
+                pending = []
+            else:
+                pen.lineTo(pt)
+        else:
+            pending.append(pt)
+    if pending:
+        # Trailing controls close back onto the start point.
+        pen.qCurveTo(*pending, pts[start])
+    pen.closePath()
+
+
 def draw_glyph_fixed_grid(
     pen: TTGlyphPen, 
     contours: list[np.ndarray], 
@@ -170,6 +239,8 @@ def draw_glyph_fixed_grid(
     y_shift_px: float = 0.0,
     align_mode: str = "geometric",
     visual_center_x: float | None = None,
+    use_curves: bool = True,
+    corner_angle: float = 72.0,
 ) -> int:
     """
     Рисует глиф, полагаясь на координаты внутри ячейки, а не на bbox глифа.
@@ -203,16 +274,21 @@ def draw_glyph_fixed_grid(
         # contour points are in cell-local coordinates (0..cell_w, 0..cell_h)
         # Convert to TTF coords (Y up). 0 is the baseline.
         # Formula: (pixel_baseline - y) * scale
-        start_pt = contour[0]
-        sx = (start_pt[0] - x_anchor) * scale + side_bearing
-        sy = (pixel_baseline - (start_pt[1] - y_shift_px)) * scale
-        pen.moveTo((sx, sy))
-
-        for pt in contour[1:]:
-            px = (pt[0] - x_anchor) * scale + side_bearing
-            py = (pixel_baseline - (pt[1] - y_shift_px)) * scale
-            pen.lineTo((px, py))
-        pen.closePath()
+        placed = [
+            (
+                (pt[0] - x_anchor) * scale + side_bearing,
+                (pixel_baseline - (pt[1] - y_shift_px)) * scale,
+            )
+            for pt in contour
+        ]
+        if use_curves and len(placed) >= 3:
+            corners = detect_corners(np.asarray(placed, dtype=float), corner_angle)
+            draw_contour_quadratic(pen, placed, corners)
+        else:
+            pen.moveTo(placed[0])
+            for px, py in placed[1:]:
+                pen.lineTo((px, py))
+            pen.closePath()
     
     # Advance width: ширина контента + боковые отступы
     # Либо фиксированная ширина ячейки, если шрифт моноширинный
@@ -456,6 +532,11 @@ def main() -> None:
     parser.add_argument("--threshold", type=int, default=127)
     parser.add_argument("--contour-level", type=float, default=0.5)
     parser.add_argument("--simplify", type=float, default=0.25, help="Contour tolerance in source pixels.")
+    parser.add_argument("--no-curves", dest="curves", action="store_false",
+                        help="Emit straight-line outlines instead of quadratic curves (legacy).")
+    parser.set_defaults(curves=True)
+    parser.add_argument("--corner-angle", type=float, default=72.0,
+                        help="Deviation angle in degrees above which a vertex stays a sharp corner.")
     parser.add_argument("--edge-blur", type=float, default=0.45, help="Edge smoothing radius in source pixels.")
     parser.add_argument("--trace-scale", type=int, default=4)
     parser.add_argument("--trace-blur", type=float, default=1.0)
@@ -573,6 +654,7 @@ def main() -> None:
                 cell_img=cell_img,
                 invert=invert,
                 threshold=args.threshold,
+                skip_smoothing=args.curves,
                 keep_components=component_limit_for_char(ch, args.keep_components),
                 min_component_area=args.min_component_area,
                 center_bias=args.component_center_bias,
@@ -712,7 +794,9 @@ def main() -> None:
             cell_w,
             y_shift_px=glyph_entry["y_shift_px"],
             align_mode=args.align_mode,
-            visual_center_x=glyph_entry.get("visual_center_x"),
+            visual_center_x=glyph_entry.get("visual_center_x",
+            use_curves=args.curves,
+            corner_angle=args.corner_angle),
         )
 
         glyph_dict[ch] = pen.glyph()
