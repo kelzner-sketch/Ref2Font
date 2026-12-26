@@ -188,32 +188,120 @@ def detect_corners(points: np.ndarray, angle_threshold_deg: float = 72.0) -> set
     return corners
 
 
-def draw_contour_quadratic(pen, pts: list[tuple[float, float]], corners: set[int]) -> None:
+def _quad_extrema_params(p0, p1, p2) -> list[float]:
+    """Parameters in (0, 1) where a quadratic Bezier reaches an axis extreme."""
+    out: list[float] = []
+    for a0, a1, a2 in ((p0[0], p1[0], p2[0]), (p0[1], p1[1], p2[1])):
+        denom = a0 - 2.0 * a1 + a2
+        if abs(denom) < 1e-12:
+            continue
+        t = (a0 - a1) / denom
+        if 1e-6 < t < 1.0 - 1e-6:
+            out.append(t)
+    return sorted(set(out))
+
+
+def _split_quad(p0, p1, p2, t):
+    """de Casteljau split of a quadratic at t -> (left, right) control triples."""
+    a = (p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t)
+    b = (p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t)
+    m = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+    return (p0, a, m), (m, b, p2)
+
+
+def insert_extrema(points: list[tuple[float, float]], on_flags: list[bool]):
+    """Add on-curve points where each quadratic segment reaches an extreme.
+
+    Fonts are expected to carry on-curve points at the top, bottom, left and
+    right of every curve. Hinting relies on them, and editors such as Glyphs
+    and FontForge report their absence as an error. The B-spline written by
+    draw_contour_quadratic has none except at corners, so they are added here.
+    """
+    n = len(points)
+    if n < 3:
+        return points, on_flags
+    # Expand to explicit on-curve points: TrueType implies one midway between
+    # consecutive off-curve points.
+    seq: list[tuple[tuple[float, float], bool]] = []
+    for i in range(n):
+        pt, on = points[i], on_flags[i]
+        if not on and not on_flags[(i - 1) % n]:
+            prev = points[(i - 1) % n]
+            seq.append((((prev[0] + pt[0]) / 2.0, (prev[1] + pt[1]) / 2.0), True))
+        seq.append((pt, on))
+    if not any(on for _, on in seq):
+        return points, on_flags
+
+    # Rotate so the contour starts on-curve, then walk segment by segment.
+    start = next(i for i, (_, on) in enumerate(seq) if on)
+    seq = seq[start:] + seq[:start]
+    out_pts: list[tuple[float, float]] = []
+    out_on: list[bool] = []
+    m = len(seq)
+    i = 0
+    while i < m:
+        pt, on = seq[i]
+        if on:
+            out_pts.append(pt)
+            out_on.append(True)
+            nxt = seq[(i + 1) % m]
+            if not nxt[1]:
+                end = seq[(i + 2) % m][0]
+                p0, p1, p2 = pt, nxt[0], end
+                ts = _quad_extrema_params(p0, p1, p2)
+                if ts:
+                    cur = (p0, p1, p2)
+                    prev_t = 0.0
+                    for t in ts:
+                        local = (t - prev_t) / (1.0 - prev_t)
+                        left, cur = _split_quad(cur[0], cur[1], cur[2], local)
+                        out_pts.append(left[1]); out_on.append(False)
+                        out_pts.append(left[2]); out_on.append(True)
+                        prev_t = t
+                    out_pts.append(cur[1]); out_on.append(False)
+                else:
+                    out_pts.append(p1); out_on.append(False)
+                i += 2
+                continue
+        i += 1
+    return out_pts, out_on
+
+
+def draw_contour_quadratic(pen, pts: list[tuple[float, float]], corners: set[int],
+                           add_extrema: bool = True) -> None:
     """Emit one closed contour as a TrueType quadratic B-spline.
 
     Vertices marked as corners are written as on-curve points so they stay sharp.
     Every other vertex is an off-curve control point; TrueType implies an on-curve
     point midway between consecutive off-curve points, which is exactly the limit
     curve Chaikin subdivision converges to. The result is the same shape the old
-    polygon approximated, with roughly a quarter of the points and real curves.
+    polygon approximated, with real curves instead of straight facets.
+
+    With add_extrema set, on-curve points are also placed where each curve reaches
+    its top, bottom, left or right, which hinting needs and font editors expect.
     """
     n = len(pts)
     if n < 3:
         return
-    if not corners:
-        # Fully smooth contour: all points off-curve, no explicit start point.
+    on_flags = [i in corners for i in range(n)]
+    if add_extrema:
+        pts, on_flags = insert_extrema(list(pts), on_flags)
+        n = len(pts)
+        if n < 3:
+            return
+
+    if not any(on_flags):
         pen.qCurveTo(*pts, None)
         pen.closePath()
         return
 
-    order = sorted(corners)
-    start = order[0]
+    start = on_flags.index(True)
     pen.moveTo(pts[start])
     pending: list[tuple[float, float]] = []
     for step in range(1, n + 1):
         idx = (start + step) % n
         pt = pts[idx]
-        if idx in corners:
+        if on_flags[idx]:
             if pending:
                 pen.qCurveTo(*pending, pt)
                 pending = []
@@ -222,7 +310,6 @@ def draw_contour_quadratic(pen, pts: list[tuple[float, float]], corners: set[int
         else:
             pending.append(pt)
     if pending:
-        # Trailing controls close back onto the start point.
         pen.qCurveTo(*pending, pts[start])
     pen.closePath()
 
