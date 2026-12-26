@@ -1,6 +1,7 @@
-﻿numpy
+numpy
 pillow
 fonttools
 scikit-image
 scipy
 tqdm
+torch
