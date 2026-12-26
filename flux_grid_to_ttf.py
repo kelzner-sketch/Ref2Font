@@ -314,6 +314,97 @@ def draw_contour_quadratic(pen, pts: list[tuple[float, float]], corners: set[int
     pen.closePath()
 
 
+# Characters that can be built from glyphs the atlas already contains, so they
+# cost no generation. Each entry: glyph name -> (codepoint, source char, recipe).
+DERIVED_GLYPHS: dict[str, tuple[int, str, str]] = {
+    "quotesingle":      (0x0027, ",", "raise"),
+    "quoteright":       (0x2019, ",", "raise"),
+    "quoteleft":        (0x2018, ",", "raise-flip"),
+    "quotedblright":    (0x201D, ",", "raise-double"),
+    "quotedblleft":     (0x201C, ",", "raise-flip-double"),
+    "endash":           (0x2013, "-", "widen-1.6"),
+    "emdash":           (0x2014, "-", "widen-2.4"),
+    "ellipsis":         (0x2026, ".", "triple"),
+    "periodcentered":   (0x00B7, ".", "raise-half"),
+}
+
+
+class _DrawableGlyph:
+    """Adapter so TTGlyphPen can decompose a component that carries a transform."""
+
+    def __init__(self, glyph, table):
+        self._glyph = glyph
+        self._table = table
+
+    def draw(self, pen):
+        self._glyph.draw(pen, self._table)
+
+
+def build_derived_glyphs(glyph_dict, metrics, charset, upm, cap_height):
+    """Create composite glyphs for characters derivable from existing ones.
+
+    A raised comma is the standard way to draw an apostrophe, and repeating it
+    gives the quotation marks; dashes are a stretched hyphen and the ellipsis is
+    three periods. Each result is a real composite referencing the source glyph,
+    so it keeps the face's own shape and follows any later edit to it.
+    """
+    made: dict[str, tuple[int, int, int]] = {}
+    drawable = {n: _DrawableGlyph(g, glyph_dict) for n, g in glyph_dict.items()}
+    # Measure the cap height from the drawn letters themselves. The cap_height
+    # carried through from metrics normalisation is in atlas pixels, not font
+    # units, so it cannot be compared against a glyph's yMax.
+    caps = [getattr(glyph_dict[c], "yMax", None) for c in "HEFTILABDMNPRU"
+            if c in glyph_dict and getattr(glyph_dict[c], "numberOfContours", 0) > 0]
+    caps = [c for c in caps if c is not None]
+    top = int(max(caps)) if caps else int(upm * 0.7)
+    for name, (code, srcchar, recipe) in DERIVED_GLYPHS.items():
+        if srcchar not in charset or srcchar not in glyph_dict:
+            continue
+        src = glyph_dict[srcchar]
+        src_adv, src_lsb = metrics[srcchar]
+        y_max = getattr(src, "yMax", None)
+        if y_max is None:
+            continue
+        pen = TTGlyphPen(drawable)
+        lift = max(0, top - int(y_max))
+        if recipe == "raise":
+            pen.addComponent(srcchar, (1, 0, 0, 1, 0, lift))
+            adv = src_adv
+        elif recipe == "raise-half":
+            pen.addComponent(srcchar, (1, 0, 0, 1, 0, max(0, top // 2 - int(y_max))))
+            adv = src_adv
+        elif recipe == "raise-flip":
+            # 180 degree turn about the glyph's own box, then lifted.
+            pen.addComponent(srcchar, (-1, 0, 0, -1, src_adv, int(y_max) + lift + int(y_max)))
+            adv = src_adv
+        elif recipe in ("raise-double", "raise-flip-double"):
+            gap = max(int(src_adv * 0.15), 1)
+            if recipe == "raise-double":
+                pen.addComponent(srcchar, (1, 0, 0, 1, 0, lift))
+                pen.addComponent(srcchar, (1, 0, 0, 1, src_adv + gap, lift))
+            else:
+                flip_y = int(y_max) + lift + int(y_max)
+                pen.addComponent(srcchar, (-1, 0, 0, -1, src_adv, flip_y))
+                pen.addComponent(srcchar, (-1, 0, 0, -1, src_adv * 2 + gap, flip_y))
+            adv = src_adv * 2 + gap
+        elif recipe.startswith("widen-"):
+            factor = float(recipe.split("-", 1)[1])
+            pen.addComponent(srcchar, (factor, 0, 0, 1, 0, 0))
+            adv = int(src_adv * factor)
+        elif recipe == "triple":
+            gap = max(int(src_adv * 0.1), 1)
+            step = src_adv + gap
+            for i in range(3):
+                pen.addComponent(srcchar, (1, 0, 0, 1, step * i, 0))
+            adv = step * 3
+        else:
+            continue
+        glyph_dict[name] = pen.glyph()
+        metrics[name] = (adv, src_lsb)
+        made[name] = (code, adv, src_lsb)
+    return made
+
+
 def draw_glyph_fixed_grid(
     pen: TTGlyphPen, 
     contours: list[np.ndarray], 
@@ -533,6 +624,8 @@ def main() -> None:
     parser.add_argument("--font-name", default="FluxFont")
     parser.add_argument("--language", choices=PRESET_CHARSETS, default="latin")
     parser.add_argument("--charset", default=None)
+    parser.add_argument("--derive-extras", action="store_true",
+                        help="Add apostrophes, quotes, dashes and the ellipsis as composites built from the comma, hyphen and period already in the atlas.")
     parser.add_argument("--metrics-mode", choices=["normalized", "legacy"], default="normalized",
                         help="Normalize letter heights and baselines, or retain atlas placement.")
     parser.add_argument("--debug-dir", default=None)
@@ -836,6 +929,9 @@ def main() -> None:
 
     fb = FontBuilder(args.upm, isTTF=True)
     glyph_order = [".notdef"] + list(args.charset)
+    derived_names = [n for n, (_, srcchar, _) in DERIVED_GLYPHS.items()
+                     if args.derive_extras and srcchar in args.charset]
+    glyph_order += derived_names
     has_space = " " in args.charset
     if not has_space:
         glyph_order.append("space")
@@ -896,8 +992,20 @@ def main() -> None:
         space_advance = max(int(args.upm * 0.33), args.side_bearing * 2)
         metrics["space"] = (space_advance, 0)
 
+    derived_made = {}
+    if args.derive_extras:
+        derived_made = build_derived_glyphs(glyph_dict, metrics, args.charset, args.upm, cap_height)
+        for name in derived_names:
+            if name not in glyph_dict:
+                pen_empty = TTGlyphPen(None)
+                glyph_dict[name] = pen_empty.glyph()
+                metrics[name] = (0, 0)
+        print(f"Derived {len(derived_made)} extra glyphs: {', '.join(sorted(derived_made))}")
+
     fb.setupGlyf(glyph_dict)
     cmap = {ord(c): c for c in args.charset}
+    for name, (code, _adv, _lsb) in derived_made.items():
+        cmap.setdefault(code, name)
     if not has_space:
         cmap[ord(" ")] = "space"
     fb.setupCharacterMap(cmap)
