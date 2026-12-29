@@ -45,7 +45,7 @@ class FontExportTests(unittest.TestCase):
                     for group in (capitals, lowercase):
                         glyphs = [glyf[cmap[ord(ch)]] for ch in group]
                         self.assertLessEqual(max(g.yMax for g in glyphs) - min(g.yMax for g in glyphs), 1)
-                        self.assertTrue(all(g.yMin == 0 for g in glyphs))
+                        self.assertTrue(all(abs(g.yMin) <= 1 for g in glyphs))
                     self.assertGreaterEqual(glyf[cmap[ord(accent)]].numberOfContours, 2)
                     self.assertEqual(font["OS/2"].version, 4)
                     self.assertTrue(font["OS/2"].fsSelection & 128)

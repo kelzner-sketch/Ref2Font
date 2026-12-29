@@ -1,7 +1,7 @@
 import unittest
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 from flux_grid_to_ttf import clean_cell_components, contours_from_image, draw_glyph_fixed_grid
@@ -84,6 +84,73 @@ class GlyphTests(unittest.TestCase):
         glyph.recalcBounds(None)
         self.assertGreaterEqual(glyph.xMin, 0)
         self.assertGreaterEqual(advance - glyph.xMax, 0)
+
+    @staticmethod
+    def _trace(image, **kwargs):
+        options = dict(level=0.5, simplify=0.25, trace_scale=1, trace_blur=1.0, smooth_iters=0,
+                       invert=True, edge_blur=0.45, skip_smoothing=True)
+        return contours_from_image(image, **{**options, **kwargs})[0]
+
+    @staticmethod
+    def _area(contours):
+        return sum(abs(np.sum(p[:, 0] * np.roll(p[:, 1], 1) - p[:, 1] * np.roll(p[:, 0], 1))) / 2 for p in contours)
+
+    @staticmethod
+    def _stroke(width):
+        """A diagonal stroke `width` source pixels wide, drawn large and reduced, then enlarged 4x."""
+        image = Image.new("L", (800, 800), 255)
+        ImageDraw.Draw(image).line([(100, 150), (700, 600)], fill=0, width=round(width * 10))
+        return image.resize((80, 80), Image.Resampling.BOX).resize((320, 320), Image.Resampling.LANCZOS)
+
+    def test_hairline_survives_at_its_own_width(self):
+        image = self._stroke(0.5)
+        self.assertLess(self._area(self._trace(image)), 50)  # what a fixed level does
+        area = self._area(self._trace(image, hairline_floor=0.2, source_px=4.0))
+        expected = (1 - np.asarray(image) / 255.0).sum()  # total ink is width times length
+        self.assertAlmostEqual(area / expected, 1.0, delta=0.2)
+
+    def test_hairline_rule_leaves_heavy_strokes_alone(self):
+        image = self._stroke(6)
+        plain = self._area(self._trace(image))
+        self.assertAlmostEqual(self._area(self._trace(image, hairline_floor=0.2, source_px=4.0)) / plain, 1.0, delta=0.01)
+
+    def test_heavy_corners_do_not_grow_specks(self):
+        page = Image.new("L", (1200, 1200), 255)
+        ImageDraw.Draw(page).polygon([(200, 900), (520, 250), (640, 250), (960, 900), (800, 900), (580, 430), (360, 900)], fill=0)
+        image = page.resize((120, 120), Image.Resampling.BOX).resize((480, 480), Image.Resampling.LANCZOS)
+        self.assertEqual(len(self._trace(image, hairline_floor=0.2, source_px=4.0)), 1)
+
+    def test_paper_shadow_is_not_a_hairline(self):
+        image = Image.new("L", (320, 320), 235)
+        ImageDraw.Draw(image).rectangle((60, 60, 220, 200), fill=165)
+        self.assertEqual(self._trace(image, hairline_floor=0.2, source_px=4.0), [])
+
+    def test_neighbor_cut_by_the_cell_edge_is_not_a_hairline(self):
+        # Only the first row of the next letter reaches into this cell's margin.
+        page = Image.new("L", (400, 400), 255)
+        ImageDraw.Draw(page).rectangle((140, 100, 180, 260), fill=0)
+        ImageDraw.Draw(page).rectangle((120, 349, 240, 399), fill=0)
+        cell = page.crop((50, 50, 350, 350))
+        options = dict(hairline_floor=0.2, source_px=4.0)
+        self.assertEqual(len(self._trace(cell, context=page, bleed=(20, 20, 20, 20), **options)), 1)
+
+    def test_cleanup_keeps_a_hairline(self):
+        image = self._stroke(0.5)
+        ImageDraw.Draw(image).rectangle((20, 200, 60, 300), fill=0)
+        options = dict(invert=True, threshold=127, keep_components=3, min_component_area=6,
+                       center_bias=0.25, core_overlap_min=0.25)
+        dark = lambda im: int((np.asarray(im)[:190] < 200).sum())
+        self.assertGreater(dark(clean_cell_components(image, hairline_floor=0.2, source_px=4.0, **options)),
+                           0.9 * dark(image))
+
+    def test_normalization_keeps_letters_that_are_drawn_different(self):
+        # A row of 40 px capitals, one drifted by a pixel, and a swash J hanging below the line.
+        glyphs = [entry(c, [rectangle(0, 10, 20, 40)]) for c in "ABCDE"]
+        drifted, swash = entry("H", [rectangle(0, 9, 20, 41)]), entry("J", [rectangle(0, 10, 20, 56)])
+        normalize_metrics(glyphs + [drifted, swash])
+        self.assertAlmostEqual(np.ptp(drifted["contours"][0][:, 1]), 40)
+        self.assertAlmostEqual(np.ptp(swash["contours"][0][:, 1]), 56)
+        self.assertAlmostEqual(swash["contours"][0][:, 1].max(), 16)
 
 
 if __name__ == "__main__":

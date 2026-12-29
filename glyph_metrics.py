@@ -16,6 +16,11 @@ DESCENDERS = set("gjpqyДЦЩдруфцщQФf")
 ACCENTED = set("ijЁЙёй")
 
 
+# Generated atlases wobble by a percent or three from cell to cell. A letter
+# further off than this is drawn that way: a swash capital, a short script t.
+DRIFT = 0.10
+
+
 def bounds(contours):
     points = np.vstack(contours)
     return (*points.min(axis=0), *points.max(axis=0))
@@ -47,9 +52,13 @@ def normalize_metrics(entries):
     of their row's peers instead of stretching their entire bbox onto the body.
     Uniform scaling preserves stroke proportions; dots and accents move with
     their letter. Unknown symbols keep their legacy baseline placement.
+
+    Only small differences are evened out. A letter whose height or foot is well
+    away from its peers keeps the size and the position it was drawn at.
     """
     samples = {"cap": [], "x": []}
     rows = {}
+    feet = {}
     for entry in entries:
         if not entry["contours"]:
             continue
@@ -61,6 +70,7 @@ def normalize_metrics(entries):
             if height > 0:
                 samples[group].append(height)
                 rows.setdefault((entry["row"], group), []).append(height)
+                feet.setdefault(entry["row"], []).append(bottom)
     if not any(samples.values()):
         # A symbols-only/custom charset has no evidence for typographic heights.
         for entry in entries:
@@ -88,11 +98,20 @@ def normalize_metrics(entries):
             if ch in DESCENDERS:
                 peers = rows.get((entry["row"], group), samples[group])
                 body_height = float(np.median(peers)) if peers else target
-                factor = float(np.clip(target / body_height, 0.8, 1.25))
+                factor = target / body_height
+                if abs(body_height / target - 1.0) > DRIFT:
+                    factor = 1.0
                 baseline = top + target / factor
             else:
-                factor = float(np.clip(target / height, 0.8, 1.25))
+                factor = target / height
                 baseline = bottom
+                if abs(height / target - 1.0) > DRIFT:
+                    factor = 1.0
+            row_feet = feet.get(entry["row"], [])
+            if len(row_feet) >= 3:
+                foot = float(np.median(row_feet))
+                if abs(baseline - foot) > DRIFT * target:
+                    baseline = foot
         elif ch == ".":
             baseline = bottom
         elif ch == ",":

@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image, ImageFilter
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
+from scipy import ndimage
 from scipy.ndimage import distance_transform_edt
 from glyph_metrics import normalize_metrics
 from scripts.atlas_to_ttf import PRESET_CHARSETS
@@ -118,6 +119,76 @@ def chaikin_smooth(points: np.ndarray, iterations: int = 1) -> np.ndarray:
     return points
 
 
+def keep_hairlines(ink: np.ndarray, level: float, src_px: float, floor: float) -> np.ndarray:
+    """Redraw strokes thinner than a source pixel so they cross `level`.
+
+    Such a stroke is stored as a gray smear about a pixel and a half wide, which
+    a half-ink level drops. A lower level brings it back, but too fat, and broken
+    into beads where the smear crosses the pixel grid. The ink itself is intact
+    though: across the smear it adds up to the width of the real stroke. So find
+    the middle of the smear, and draw a stroke there as wide as its ink.
+
+    The smear's cross-section is close to a Gaussian, whose logarithm is a
+    parabola. Its slope over its curvature is the distance to the middle, its
+    curvature gives the blur, and the two with the ink's height give the width.
+
+    Only thin detail qualifies. A gray area wider than a few source pixels, such
+    as a paper shadow, is removed by the opening and left alone, and strokes that
+    already reach the level keep their outline.
+    """
+    rows, cols = np.nonzero(ink >= floor)
+    if not len(rows):
+        return ink
+    # Most of a cell is empty paper, so work on the letter and a margin.
+    edge = int(np.ceil(8 * src_px))
+    window = (slice(max(0, rows.min() - edge), rows.max() + edge + 1),
+              slice(max(0, cols.min() - edge), cols.max() + edge + 1))
+    whole, ink = ink.copy(), ink[window]
+    size = 2 * max(1, int(round(2.0 * src_px))) + 1
+    thin = ink - ndimage.grey_opening(ink, size=(size, size))
+    near = 2 * max(1, int(round(1.5 * src_px))) + 1
+    faint = ndimage.maximum_filter(thin, size=(near, near)) >= floor
+    if not faint.any():
+        return whole
+    blur = 0.75 * src_px
+    even, dy, dx, dyy, dxx, dxy = (ndimage.gaussian_filter(thin, blur, order=o)
+                                   for o in ((0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (1, 1)))
+    smear = faint & (even > 0.3 * ndimage.maximum_filter(even, size=(near, near)))
+    safe = np.maximum(even, 1e-4)
+    dy, dx = dy / safe, dx / safe
+    dyy, dxx, dxy = dyy / safe - dy * dy, dxx / safe - dx * dx, dxy / safe - dx * dy
+    # Across the stroke is the direction in which the log of the ink bends most.
+    root = np.sqrt(((dxx - dyy) / 2.0) ** 2 + dxy ** 2)
+    bend = (dxx + dyy) / 2.0 - root
+    angle = 0.5 * np.arctan2(2.0 * dxy, dxx - dyy) + np.pi / 2.0
+    smear &= bend < 0
+    # Variance of the smear. Where two strokes meet the ink bends less than one
+    # smeared line can, which would read as a wide stroke and leave a blob.
+    spread = np.minimum(1.0 / np.maximum(-bend, 1e-6), blur ** 2 + (0.6 * src_px) ** 2)
+    away = np.abs(dx * np.cos(angle) + dy * np.sin(angle)) * spread
+    width = even * np.exp(np.minimum(away ** 2 / (2.0 * spread), 4.0)) * np.sqrt(2.0 * np.pi * spread)
+    weight = np.where(smear, even, 0.0)
+    width = (ndimage.gaussian_filter(width * weight, src_px)
+             / np.maximum(ndimage.gaussian_filter(weight, src_px), 1e-6))
+    # From about a pixel up the ordinary outline is right, so never go beyond it.
+    width = np.minimum(width, 0.8 * src_px)
+    stroke = level + (width / 2.0 - away) / (2.0 * src_px)
+    stroke = np.where(smear, stroke, 0.0)
+    # The corner of a heavy letter is thin detail too, but it has no length.
+    pieces, count = ndimage.label(stroke >= level, np.ones((3, 3)))
+    if count:
+        heavy = distance_transform_edt(ink < level) <= 1.5 * src_px
+        speck = np.zeros(count + 1, dtype=bool)
+        speck[np.unique(pieces[heavy])] = True
+        speck[0] = False
+        for index, (rows, cols) in enumerate(ndimage.find_objects(pieces), 1):
+            if np.hypot(rows.stop - rows.start, cols.stop - cols.start) >= 3.0 * src_px:
+                speck[index] = False
+        stroke[ndimage.maximum_filter(speck[pieces], size=5)] = 0.0
+    whole[window] = np.maximum(ink, stroke)
+    return whole
+
+
 def contours_from_image(
     img: Image.Image,
     level: float,
@@ -128,6 +199,10 @@ def contours_from_image(
     invert: bool,
     edge_blur: float = 0.45,
     skip_smoothing: bool = False,
+    hairline_floor: float = 0.0,
+    source_px: float = 1.0,
+    context: Image.Image | None = None,
+    bleed: tuple[int, int, int, int] = (0, 0, 0, 0),
 ) -> tuple[list[np.ndarray], tuple[float, float, float, float] | None]:
     
     # Подготовка
@@ -153,6 +228,34 @@ def contours_from_image(
     # Normalize foreground to white for contour extraction.
     if invert:
         arr = 1.0 - arr
+
+    if hairline_floor > 0:
+        # `context` is the same cell with a wider margin. Judging thinness there
+        # stops a neighbor's stem, cut by the cell edge, passing for a hairline.
+        wide = work if context is None else context.convert("L")
+        if context is not None:
+            if edge_blur > 0:
+                wide = wide.filter(ImageFilter.GaussianBlur(radius=edge_blur))
+            if trace_scale > 1:
+                wide = wide.resize((wide.width * trace_scale, wide.height * trace_scale), resample=Image.Resampling.LANCZOS)
+            if trace_blur > 0:
+                wide = wide.filter(ImageFilter.GaussianBlur(radius=trace_blur))
+        ink = np.array(wide, dtype=np.float32) / 255.0
+        if invert:
+            ink = 1.0 - ink
+        ink = keep_hairlines(ink, level, source_px * trace_scale, hairline_floor)
+        edge = pad * trace_scale
+        my, mx = (ink.shape[0] - arr.shape[0]) // 2, (ink.shape[1] - arr.shape[1]) // 2
+        inside = (slice(edge, arr.shape[0] - edge), slice(edge, arr.shape[1] - edge))
+        lifted = ink[my:my + arr.shape[0], mx:mx + arr.shape[1]][inside]
+        # A hairline lying wholly in the bleed margin belongs to the next letter.
+        labels, count = ndimage.label((lifted >= level) | (arr[inside] >= level), np.ones((3, 3)))
+        left, top, right, bottom = (b * trace_scale for b in bleed)
+        core = labels[top:labels.shape[0] - bottom, left:labels.shape[1] - right]
+        mine = np.zeros(count + 1, dtype=bool)
+        mine[np.unique(core)] = True
+        mine[0] = True
+        arr[inside] = np.where(mine[labels], np.maximum(arr[inside], lifted), arr[inside])
 
     contours = measure.find_contours(arr, level=level)
 
@@ -590,6 +693,9 @@ def clean_cell_components(
     center_bias: float,
     core_overlap_min: float,
     core_box: tuple[int, int, int, int] | None = None,
+    hairline_floor: float = 0.0,
+    source_px: float = 1.0,
+    context: Image.Image | None = None,
 ) -> Image.Image:
     arr = np.array(cell_img.convert("L"), dtype=np.uint8)
     bg_val = 255 if invert else 0
@@ -597,11 +703,26 @@ def clean_cell_components(
         fg = arr < threshold
     else:
         fg = arr > threshold
+    has_hairlines = False
+    if hairline_floor > 0:
+        # Hairlines are gray, so the threshold alone would clean them away.
+        wide = np.asarray(cell_img if context is None else context, dtype=np.float32) / 255.0
+        thin = keep_hairlines(1.0 - wide if invert else wide, 0.5, source_px, hairline_floor) >= 0.5
+        my, mx = (thin.shape[0] - fg.shape[0]) // 2, (thin.shape[1] - fg.shape[1]) // 2
+        thin = thin[my:my + fg.shape[0], mx:mx + fg.shape[1]] & ~fg
+        fg = fg | thin
+        has_hairlines = bool(thin.any())
 
     if not np.any(fg):
         return Image.fromarray(np.full_like(arr, bg_val, dtype=np.uint8), mode="L")
 
-    labels = measure.label(fg, connectivity=2)
+    if has_hairlines:
+        # A faint stroke can still have a gap. Count pieces about a source pixel
+        # apart as one, or the component limit throws half a letter away.
+        joined = distance_transform_edt(~fg) <= max(1.0, 1.5 * source_px)
+        labels = np.where(fg, measure.label(joined, connectivity=2), 0)
+    else:
+        labels = measure.label(fg, connectivity=2)
     if labels.max() <= 0:
         return Image.fromarray(np.full_like(arr, bg_val, dtype=np.uint8), mode="L")
 
@@ -643,9 +764,10 @@ def clean_cell_components(
     cleaned = np.isin(labels, list(keep_labels))
     # Retain the grayscale fringe belonging to a kept component. Thresholding
     # it away creates a staircase before the contour tracer even starts.
+    fringe = max(2.0, 1.5 * source_px) if hairline_floor > 0 else 2.0
     distance, nearest = distance_transform_edt(labels == 0, return_indices=True)
     nearest_labels = labels[tuple(nearest)]
-    cleaned |= (labels == 0) & (distance <= 2.0) & np.isin(nearest_labels, list(keep_labels))
+    cleaned |= (labels == 0) & (distance <= fringe) & np.isin(nearest_labels, list(keep_labels))
     out = np.full_like(arr, bg_val, dtype=np.uint8)
     out[cleaned] = arr[cleaned]
     return Image.fromarray(out, mode="L")
@@ -782,6 +904,8 @@ def main() -> None:
     # Vectorization
     parser.add_argument("--threshold", type=int, default=127)
     parser.add_argument("--contour-level", type=float, default=0.5)
+    parser.add_argument("--hairline-floor", type=float, default=0.2,
+                        help="Keep strokes thinner than a pixel whose ink peaks above this share of full black; 0 traces at --contour-level only.")
     parser.add_argument("--simplify", type=float, default=0.25, help="Contour tolerance in source pixels.")
     parser.add_argument("--no-curves", dest="curves", action="store_false",
                         help="Emit straight-line outlines instead of quadratic curves (legacy).")
@@ -828,6 +952,8 @@ def main() -> None:
         parser.error("trace-scale must be >= 1; smoothing parameters must be nonnegative")
     if not 0 < args.contour_level < 1 or not 0 <= args.threshold <= 255:
         parser.error("contour-level must be in (0, 1); threshold must be in [0, 255]")
+    if not 0 <= args.hairline_floor < 1:
+        parser.error("hairline-floor must be in [0, 1)")
     if not 0 <= args.baseline_quantile <= 1:
         parser.error("baseline-quantile must be in [0, 1]")
 
@@ -861,9 +987,11 @@ def main() -> None:
         factor = auto_upscale_factor(img, len(args.charset), args.target_cell_px)
     else:
         factor = float(args.pre_upscale)
+    source_px = 1.0
     if factor > 1.0:
         before = img.size
         img, applied = upscale_for_tracing(img, factor, args.max_pixels)
+        source_px = max(1.0, applied)
         if applied > 1.0:
             print(f"Pre-upscale: {before[0]}x{before[1]} -> {img.width}x{img.height} ({applied:.2f}x)")
     bg_is_white = detect_background_is_white(img)
@@ -922,19 +1050,28 @@ def main() -> None:
         ex1 = min(img.width, x0 + cell_w + bleed)
         ey1 = min(img.height, y0 + cell_h + bleed)
         cell_img = img.crop((ex0, ey0, ex1, ey1))
+        context = None
+        if args.hairline_floor > 0:
+            margin = 3 + int(np.ceil(4 * source_px))
+            context = Image.new("L", (cell_img.width + 2 * margin, cell_img.height + 2 * margin), 255 if invert else 0)
+            box = (max(0, ex0 - margin), max(0, ey0 - margin), min(img.width, ex1 + margin), min(img.height, ey1 + margin))
+            context.paste(img.crop(box), (box[0] - ex0 + margin, box[1] - ey0 + margin))
         contour_invert = invert
         if args.clean_components:
             cell_img = clean_cell_components(
                 cell_img=cell_img,
                 invert=invert,
                 threshold=args.threshold,
-                skip_smoothing=args.curves,
                 keep_components=component_limit_for_char(ch, args.keep_components),
                 min_component_area=args.min_component_area,
                 center_bias=args.component_center_bias,
                 core_overlap_min=args.core_overlap_min,
                 core_box=(x0 - ex0, y0 - ey0, x0 - ex0 + cell_w, y0 - ey0 + cell_h),
+                hairline_floor=args.hairline_floor,
+                source_px=source_px,
+                context=context,
             )
+            context = None  # the cleaned cell has no neighbors left to misjudge
             contour_invert = invert
 
         contours, _ = contours_from_image(
@@ -946,6 +1083,11 @@ def main() -> None:
             smooth_iters=args.smooth_iters,
             invert=contour_invert,
             edge_blur=args.edge_blur,
+            skip_smoothing=args.curves,
+            hairline_floor=args.hairline_floor,
+            source_px=source_px,
+            context=context,
+            bleed=(x0 - ex0, y0 - ey0, ex1 - x0 - cell_w, ey1 - y0 - cell_h),
         )
         visual_center_x = None
         visual_centroid = visual_centroid_from_cell(cell_img, contour_invert, args.threshold)
